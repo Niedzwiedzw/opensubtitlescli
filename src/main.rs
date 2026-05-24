@@ -1,8 +1,10 @@
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use futures::TryFutureExt;
 #[allow(unused_imports)]
-use eyre::{bail, eyre, Result, WrapErr};
 use itertools::Itertools;
 use reqwest::Url;
+use scraper_component::{scraper, TryFromElement};
 use std::path::{Path, PathBuf};
 use std::{
     fs::{self, File},
@@ -12,6 +14,8 @@ use tap::prelude::*;
 use tokio::process::Command;
 #[allow(unused_imports)]
 use tracing::{debug, error, info, instrument, trace, warn};
+
+use crate::crawler_v2::SubsRow;
 
 const HASH_BLK_SIZE: u64 = 65536;
 
@@ -68,24 +72,25 @@ fn create_hash(file: File, fsize: u64) -> Result<String> {
 }
 
 fn hash_for_file<P: AsRef<Path> + std::fmt::Debug>(path: P) -> Result<String> {
-    let size = fs::metadata(&path).wrap_err("checking file size")?.len();
+    let size = fs::metadata(&path).context("checking file size")?.len();
     if size <= HASH_BLK_SIZE {
         bail!("file too small");
     }
-    create_hash(std::fs::File::open(path).wrap_err("opening file")?, size)
+    create_hash(std::fs::File::open(path).context("opening file")?, size)
 }
 static BASE_URL: &str = "https://www.opensubtitles.org";
 
 macro_rules! sel {
     ($sel:expr) => {
-        Selector::parse($sel).unwrap_or_else(|e| panic!("parsing selector: {}\n{e:?}", $sel))
+        ::scraper_component::scraper::Selector::parse($sel)
+            .unwrap_or_else(|e| panic!("parsing selector: {}\n{e:?}", $sel))
     };
 }
 
-fn url(lang: &str, hash: String) -> Result<Url> {
+fn movie_hash_url(lang: &str, hash: String) -> Result<Url> {
     format!("{BASE_URL}/pl/search/sublanguageid-{lang}/moviehash-{hash}")
         .parse()
-        .wrap_err("invalid url")
+        .context("invalid url")
 }
 
 fn to_url_in_base(url: &str) -> Result<Url> {
@@ -93,14 +98,140 @@ fn to_url_in_base(url: &str) -> Result<Url> {
         true => url.to_string(),
         false => format!("{BASE_URL}{url}"),
     };
-    url.parse().wrap_err_with(|| format!("invalid url: {url}"))
+    url.parse().with_context(|| format!("invalid url: {url}"))
+}
+
+pub mod crawler_v2 {
+    use std::collections::BTreeMap;
+
+    use anyhow::Context;
+    use itertools::Itertools;
+    use scraper_component::{scraper::ElementRef, NonEmpty, TryFromElement};
+    use serde::Deserialize;
+    use tap::Pipe;
+    use tracing::{debug, info};
+
+    #[derive(Deserialize, Debug)]
+    #[serde(deny_unknown_fields)]
+    pub struct SubsRow {
+        // "": "0",
+        #[serde(rename = "")]
+        pub empty: serde_json::Value,
+        // "#CD ": "1CD",
+        #[serde(rename = "#CD")]
+        pub cd: String,
+        #[serde(rename = "Ocena napisów")]
+        pub rating: String,
+        #[serde(rename = "Pobrano")]
+        pub downloaded: String,
+        // "Nazwa release'a ": "Rear.Window.1954.1080p.BluRay.x265-RARBG",
+        #[serde(rename = "Nazwa release'a")]
+        pub release_name: String,
+        // "Udostępnił": "pinkfloyd\n                ",
+        #[serde(rename = "Udostępnił")]
+        pub uploaded_by: String,
+        // "Wysłany": "24.05.2020",
+        #[serde(rename = "Wysłany")]
+        pub uploaded_at: String,
+    }
+
+    impl SubsRow {
+        pub fn from_map<'a>(
+            map: impl IntoIterator<Item = (&'a str, &'a str)>,
+        ) -> anyhow::Result<Self> {
+            map.into_iter()
+                .collect::<BTreeMap<_, _>>()
+                .pipe_ref(serde_json::to_string_pretty)
+                .context("serializing")
+                .and_then(|v| {
+                    serde_json::from_str::<Self>(&v)
+                        .with_context(|| format!("reserializing: {v:#?}"))
+                })
+        }
+    }
+
+    #[derive(Debug, scraper_component::Component)]
+    pub struct Row {
+        #[component(selector = "td", many, map = "maybe_url")]
+        pub columns: NonEmpty<String>,
+    }
+
+    fn tricky_header<'a>(element: ElementRef<'a>) -> String {
+        std::iter::successors(Some(element), |e| {
+            e.first_child().and_then(ElementRef::wrap)
+        })
+        .find_map(|v| {
+            ["alt", "title"]
+                .into_iter()
+                .find_map(|attr| v.attr(attr))
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| element.text().map(|v| v.trim()).join(" "))
+    }
+
+    fn maybe_url<'a>(element: ElementRef<'a>) -> String {
+        std::iter::successors(Some(element), |e| {
+            e.first_child().and_then(ElementRef::wrap)
+        })
+        .find_map(|v| {
+            ["href"]
+                .into_iter()
+                .find_map(|attr| v.attr(attr))
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| element.text().map(|v| v.trim()).join(" "))
+    }
+
+    #[derive(Debug, scraper_component::Component)]
+    pub struct Table {
+        #[component(selector = "tr > th", map = "tricky_header", many)]
+        pub header: NonEmpty<String>,
+        #[component(selector = "tr:not(:has(th))", many)]
+        pub rows: NonEmpty<Row>,
+    }
+
+    impl Table {
+        pub fn from_table(table: ElementRef<'_>) -> Option<Self> {
+            debug!("{table:?}");
+            table
+                .select(&sel!("a"))
+                .any(|a| {
+                    a.attr("href")
+                        .map(|href| href.contains("download/sub"))
+                        .unwrap_or(false)
+                })
+                .then_some(table)
+                .and_then(|t| Self::try_from_element(t).ok())
+        }
+        pub fn rows(&self) -> NonEmpty<BTreeMap<&str, &str>> {
+            let Self { header, rows } = self;
+
+            rows.as_ref().map(|r| {
+                header
+                    .iter()
+                    .zip(r.columns.iter())
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect::<BTreeMap<_, _>>()
+            })
+        }
+    }
+
+    #[derive(Debug, scraper_component::Component)]
+    pub struct Page {
+        #[component(selector = "table", many, filter_map = "Table::from_table")]
+        pub tables: NonEmpty<Table>,
+    }
 }
 
 pub mod crawler {
     use std::convert::identity;
 
     use super::*;
-    use eyre::ContextCompat;
+    use anyhow::anyhow;
+    use browser_proxy::{
+        proxied_browser_instance::firefox::geckodriver_instance::GeckodriverSpawnOptions, solver,
+    };
+    use futures::TryFutureExt;
     use ordered_float::OrderedFloat;
     use scraper::{ElementRef, Html, Selector};
 
@@ -123,14 +254,14 @@ pub mod crawler {
 
     impl SubsEntry {
         fn from_table_row_element(element: ElementRef<'_>) -> Result<Self> {
-            let tr_selector = Selector::parse("td").map_err(|e| eyre!("{e:?}"))?;
-            let a_selector = Selector::parse("a").map_err(|e| eyre!("{e:?}"))?;
+            let tr_selector = Selector::parse("td").map_err(|e| anyhow!("{e:?}"))?;
+            let a_selector = Selector::parse("a").map_err(|e| anyhow!("{e:?}"))?;
             let mut trs = element.select(&tr_selector);
             let mut idx: i32 = -1;
             let mut next = || {
                 idx += 1;
                 trs.next()
-                    .ok_or_else(|| eyre!("fetching entry number [{idx}]"))
+                    .ok_or_else(|| anyhow!("fetching entry number [{idx}]"))
             };
             Ok(Self {
                 name: next().map(|v| v.text().join(" "))?,
@@ -139,38 +270,55 @@ pub mod crawler {
                 download_url: next().and_then(|tr| {
                     tr.select(&a_selector)
                         .next()
-                        .ok_or_else(|| eyre!("no a element"))
+                        .ok_or_else(|| anyhow!("no a element"))
                         .and_then(|v| {
                             v.value()
                                 .attr("href")
-                                .ok_or_else(|| eyre!("no href element"))
+                                .ok_or_else(|| anyhow!("no href element"))
                                 .and_then(|url| {
-                                    url.parse().wrap_err_with(|| format!("invalid url: {url}"))
+                                    url.parse().with_context(|| format!("invalid url: {url}"))
                                 })
                         })
-                        .wrap_err_with(|| format!("extracting download url from [{}]", tr.html()))
+                        .with_context(|| format!("extracting download url from [{}]", tr.html()))
                 })?,
                 rating: next().and_then(|v| {
                     v.text()
                         .join(" ")
                         .trim()
                         .parse()
-                        .wrap_err("rating is not a float")
+                        .context("rating is not a float")
                 })?,
             })
         }
     }
 
     #[instrument(fields(url=%url))]
-    pub async fn get_page(url: Url) -> Result<String> {
+    pub async fn get_page(url: Url) -> Result<Html> {
         info!("fetching page");
-        reqwest::get(url)
-            .await
-            .wrap_err("fetching")?
-            .text()
-            .await
-            .wrap_err("parsing page string")
+        browser_proxy::PersonifiedClient::new(
+            &browser_proxy::ClientOptions::builder()
+                .headless(true)
+                .block_media(true)
+                .extension_websocket_port(8855)
+                .geckodriver_options(GeckodriverSpawnOptions {
+                    path: which::which("geckodriver").context("no geckodriver")?,
+                    firefox_path: "/home/niedzwiedz/Programming/autolabs/crates/undetected-firefox-patcher/src/appimage_patching/firefox-145.0.r20251118022223-x86_64.AppImage".into(),
+                    marionette_port: 8899,
+                    geckodriver_port: 8898,
+                    headless: true,
+                    user_agent: None,
+                })
+                .protection_solver(solver::solver_2captcha::Client::new("DUMMY KEY", tokio::time::Duration::from_secs(3)).context("building solver client")?)
+                .build(),
+            browser_proxy::persona::Persona {
+                fingerprint: None,
+                proxy: None,
+            },
+        )
+        .and_then(async |mut c| c.get(url.as_ref(), async |v| Ok(v.source.clone())).await)
+        .await
     }
+
     pub fn top_rated_subs(page: String, top_n: usize) -> Result<Vec<SubsEntry>> {
         let html = Html::parse_document(&page);
         let tr_selector = sel!("tr");
@@ -195,7 +343,7 @@ pub mod crawler {
                             .skip(1)
                             .map(|tr| {
                                 SubsEntry::from_table_row_element(tr)
-                                    .wrap_err_with(|| format!("parsing tr:\n{}", tr.html()))
+                                    .with_context(|| format!("parsing tr:\n{}", tr.html()))
                                     .tap_err(|message| {
                                         warn!(?message, "parsing failed");
                                     })
@@ -209,21 +357,21 @@ pub mod crawler {
                             .tap_err(|e| debug!("parsing entry {e:?}:\n{}", html.html()))
                             .ok()
                     })
-                    .wrap_err_with(|| format!("could not find table among {} tables", tables.len()))
+                    .with_context(|| format!("could not find table among {} tables", tables.len()))
             })
     }
 
     pub fn sub_download_url(page: String) -> Result<Url> {
         let html = Html::parse_document(&page);
-        let selector = Selector::parse("tr").map_err(|e| eyre!("{e:?}"))?;
+        let selector = Selector::parse("tr").map_err(|e| anyhow!("{e:?}"))?;
 
         html.select(&selector)
             .next()
-            .ok_or_else(|| eyre!("no element on page"))
+            .ok_or_else(|| anyhow!("no element on page"))
             .and_then(|v| {
                 v.value()
                     .attr("href")
-                    .ok_or_else(|| eyre!("no link present"))
+                    .ok_or_else(|| anyhow!("no link present"))
                     .and_then(to_url_in_base)
             })
     }
@@ -231,10 +379,10 @@ pub mod crawler {
     pub async fn get_zip(url: Url) -> Result<Vec<u8>> {
         reqwest::get(url)
             .await
-            .wrap_err("fetching")?
+            .context("fetching")?
             .bytes()
             .await
-            .wrap_err("parsing page string")
+            .context("parsing page string")
             .map(|v| v.to_vec())
     }
 }
@@ -244,7 +392,7 @@ fn prompt_unless_single<T: Clone + std::fmt::Display>(prompt: &str, values: Vec<
         [single] => Ok(single.clone()),
         values => inquire::Select::new(prompt, values.to_vec())
             .prompt()
-            .wrap_err("invalid selection"),
+            .context("invalid selection"),
     }
 }
 
@@ -252,10 +400,10 @@ fn with_subtitles_filename(movie_file: &Path) -> Result<PathBuf> {
     movie_file
         .extension()
         .and_then(|e| e.to_str())
-        .ok_or_else(|| eyre!("file has no extension"))
+        .ok_or_else(|| anyhow::anyhow!("file has no extension"))
         .map(|extension| format!("with-subs.{extension}"))
         .map(|extension| movie_file.with_extension(extension))
-        .wrap_err_with(|| format!("generating a with-subs file name for [{movie_file:?}]"))
+        .with_context(|| format!("generating a with-subs file name for [{movie_file:?}]"))
 }
 
 async fn soft_embed_subs(movie_file: &Path, subtitle_file: &Path, language: &str) -> Result<()> {
@@ -281,19 +429,19 @@ async fn soft_embed_subs(movie_file: &Path, subtitle_file: &Path, language: &str
         .arg(&with_subtitles_filename(movie_file)?)
         .status()
         .await
-        .wrap_err("embedding the subtitles")
+        .context("embedding the subtitles")
         .and_then(|status| {
             status
                 .success()
                 .then_some(())
-                .ok_or_else(|| eyre!("bad status code: [{status:?}]"))
+                .ok_or_else(|| anyhow::anyhow!("bad status code: [{status:?}]"))
         })
         .tap_ok(move |_| {
             info!("file with subtitles available at {with_subtitles_name:?}");
         })
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let Cli {
@@ -312,17 +460,31 @@ async fn main() -> Result<()> {
             info!(?movie_file, %language, "downloading");
             let hash = hash_for_file(&movie_file)?;
             info!("hash: {hash}");
-            let url = url(&language, hash)?;
-            let page = crawler::get_page(url).await?;
-            let link = crawler::top_rated_subs(page, top_n).and_then(|values| {
-                prompt_unless_single("which url do your want to download", values)
-                    .wrap_err("selecting url to download")
-            })?;
-            let download_url = link.download_url;
+            let url = movie_hash_url(&language, hash)?;
+            let page = crawler::get_page(url)
+                .and_then(async |p| {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+
+                    crate::crawler_v2::Page::try_from_element(p.root_element())
+                        .context("invalid page")
+                })
+                .await?;
+
+            let page = page.tables.head.rows().try_map(SubsRow::from_map)?;
+            let top_rated = page
+                .into_iter()
+                .sorted_unstable_by_key(|s| s.rating.clone())
+                .last()
+                .context("taking top rated")?;
+
+            let download_url = top_rated
+                .downloaded
+                .pipe_deref(reqwest::Url::parse)
+                .context("parsing")?;
             let zip = crawler::get_zip(download_url).await?;
             let mut zip_contents = std::io::Cursor::new(zip);
             let mut zip_reader =
-                ::zip::ZipArchive::new(&mut zip_contents).wrap_err("reading zip")?;
+                ::zip::ZipArchive::new(&mut zip_contents).context("reading zip")?;
             let files = zip_reader
                 .file_names()
                 .filter(|e| !e.to_lowercase().trim().ends_with(".nfo"))
@@ -333,24 +495,24 @@ async fn main() -> Result<()> {
             info!(?files, "found files");
 
             let file = prompt_unless_single("Select the subtitle file", files)
-                .wrap_err("choosing subtitle file")?;
+                .context("choosing subtitle file")?;
 
             let extension = file
                 .split('.')
                 .next_back()
-                .ok_or_else(|| eyre!("this file has no extension"))?;
+                .ok_or_else(|| anyhow::anyhow!("this file has no extension"))?;
 
             let file = zip_reader
                 .by_name(&file)
-                .wrap_err_with(|| format!("extracting {file} from the archive"))?
+                .with_context(|| format!("extracting {file} from the archive"))?
                 .pipe(BufReader::new)
                 .bytes()
-                .map(|v| v.wrap_err("invalid byte"))
+                .map(|v| v.context("invalid byte"))
                 .collect::<Result<Vec<_>>>()?;
             let subtitle_file = movie_file.with_extension(extension);
             tokio::fs::write(&subtitle_file, &file)
                 .await
-                .wrap_err_with(|| format!("writing subtitle file to {subtitle_file:?}"))?;
+                .with_context(|| format!("writing subtitle file to {subtitle_file:?}"))?;
             println!("{subtitle_file:?}");
 
             match inquire::Select::new(
@@ -367,5 +529,37 @@ async fn main() -> Result<()> {
                 false => Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use scraper_component::scraper::Html;
+    use scraper_component::TryFromElement;
+    use tap::Pipe;
+
+    use crate::crawler_v2::SubsRow;
+
+    fn perform_test(input: &str) -> Result<()> {
+        Html::parse_document(input).pipe(|h| {
+            h.root_element().pipe(|v| {
+                crate::crawler_v2::Page::try_from_element(v)
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+                    .map(|p| p.tables.as_ref().map(|t| t.rows()))
+                    .and_then(|r| r.try_map(|v| v.try_map(SubsRow::from_map)))
+                    .map(|p| println!("{p:#?}"))
+            })
+        })
+    }
+
+    #[test_log::test]
+    fn test_sample_1() -> Result<()> {
+        perform_test(include_str!("../samples/sample-1.html"))
+    }
+    #[test_log::test]
+    fn test_sample_2() -> Result<()> {
+        perform_test(include_str!("../samples/sample-2.html"))
     }
 }

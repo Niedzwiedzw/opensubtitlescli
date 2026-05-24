@@ -28,6 +28,7 @@
           mpv
           ffmpeg
           muslCC
+          geckodriver
         ];
         pkgConfigPath = pkgs.lib.makeSearchPathOutput "dev" "lib/pkgconfig" buildInputs;
         ldLibraryPath = pkgs.lib.makeLibraryPath buildInputs;
