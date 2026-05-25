@@ -25,6 +25,9 @@ const HASH_BLK_SIZE: u64 = 65536;
 struct Cli {
     /// file path
     pub movie_file: PathBuf,
+    /// path to patched undetected firefox
+    #[arg(short, long)]
+    pub firefox_path: PathBuf,
     #[arg(short, long, default_value = "eng")]
     pub language: String,
     /// you will be presented with top n values to choose from
@@ -109,7 +112,7 @@ pub mod crawler_v2 {
     use scraper_component::{scraper::ElementRef, NonEmpty, TryFromElement};
     use serde::Deserialize;
     use tap::Pipe;
-    use tracing::{debug, info};
+    use tracing::debug;
 
     #[derive(Deserialize, Debug)]
     #[serde(deny_unknown_fields)]
@@ -293,7 +296,7 @@ pub mod crawler {
     }
 
     #[instrument(fields(url=%url))]
-    pub async fn get_page(url: Url) -> Result<Html> {
+    pub async fn get_page(firefox_path: PathBuf, url: Url) -> Result<Html> {
         info!("fetching page");
         browser_proxy::PersonifiedClient::new(
             &browser_proxy::ClientOptions::builder()
@@ -302,13 +305,19 @@ pub mod crawler {
                 .extension_websocket_port(8855)
                 .geckodriver_options(GeckodriverSpawnOptions {
                     path: which::which("geckodriver").context("no geckodriver")?,
-                    firefox_path: "/home/niedzwiedz/Programming/autolabs/crates/undetected-firefox-patcher/src/appimage_patching/firefox-145.0.r20251118022223-x86_64.AppImage".into(),
+                    firefox_path: firefox_path.display().to_string(),
                     marionette_port: 8899,
                     geckodriver_port: 8898,
                     headless: true,
                     user_agent: None,
                 })
-                .protection_solver(solver::solver_2captcha::Client::new("DUMMY KEY", tokio::time::Duration::from_secs(3)).context("building solver client")?)
+                .protection_solver(
+                    solver::solver_2captcha::Client::new(
+                        "DUMMY KEY",
+                        tokio::time::Duration::from_secs(3),
+                    )
+                    .context("building solver client")?,
+                )
                 .build(),
             browser_proxy::persona::Persona {
                 fingerprint: None,
@@ -445,9 +454,10 @@ async fn soft_embed_subs(movie_file: &Path, subtitle_file: &Path, language: &str
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let Cli {
+        firefox_path,
         movie_file,
         language,
-        top_n,
+        top_n: _,
         command,
     } = Cli::parse();
     match command {
@@ -461,7 +471,7 @@ async fn main() -> Result<()> {
             let hash = hash_for_file(&movie_file)?;
             info!("hash: {hash}");
             let url = movie_hash_url(&language, hash)?;
-            let page = crawler::get_page(url)
+            let page = crawler::get_page(firefox_path, url)
                 .and_then(async |p| {
                     tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
 
